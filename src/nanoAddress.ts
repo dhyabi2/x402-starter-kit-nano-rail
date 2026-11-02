@@ -105,3 +105,10 @@ export function isValidNanoAddress(address: string): boolean {
   const expected = blake2b(decoded.key, 5).reverse();
   return expected.every((b, i) => b === decoded.checksum[i]);
 }
+
+/** The 32-byte public key of a valid Nano address, or null. */
+export function nanoAddressToPubkey(address: string): Uint8Array | null {
+  if (!isValidNanoAddress(address)) return null;
+  const decoded = decodeBody(address.slice(address.indexOf('_') + 1));
+  return decoded ? decoded.key : null;
+}

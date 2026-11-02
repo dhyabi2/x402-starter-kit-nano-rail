@@ -624,11 +624,13 @@ export class MerchantExecutor {
     // payload and confirms it via block_info, tied to a unique request ID
     // from the payload's authorization data. No facilitator.
     if (this.nanoProvider) {
-      const expectedAmount = (this.requirements as any).amount;
       const payloadAuth = (payload as any).payload?.authorization || {};
       const submittedBlockHash = payloadAuth.blockHash || payloadAuth.transactionHash || '';
-      const requestId = payloadAuth.from || payloadAuth.nonce || `${Date.now()}-${Math.random()}`;
-      const result = await this.nanoProvider.confirmPayment(submittedBlockHash, requestId);
+      // The order id issued with the 402 (echoed in accepted.extra or in the
+      // authorization). It is never taken from the payer's address.
+      const orderId =
+        payloadAuth.orderId || (payload as any).accepted?.extra?.orderId || '';
+      const result = await this.nanoProvider.confirmPayment(submittedBlockHash, orderId);
       const mapped: VerifyResult = {
         isValid: result.isValid,
         payer: result.payer,
@@ -682,8 +684,10 @@ export class MerchantExecutor {
     // Nano: the confirmed block already moved the funds, so settlement is the
     // same confirm check — nothing extra to submit and no gas to pay.
     if (this.nanoProvider) {
-      const expectedAmount = (this.requirements as any).amount;
-      const result = await this.nanoProvider.settle(expectedAmount);
+      const settleAuth = (payload as any).payload?.authorization || {};
+      const orderId =
+        settleAuth.orderId || (payload as any).accepted?.extra?.orderId || '';
+      const result = await this.nanoProvider.settle(orderId);
       console.log('\n✅ Payment settlement result:');
       console.log(`   Success: ${result.success}`);
       console.log(`   Network: ${result.network}`);

@@ -1,5 +1,7 @@
 import type { PaymentPayload } from '@x402/core/types';
-import { isValidNanoAddress } from './nanoAddress.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { isValidNanoAddress, nanoAddressToPubkey } from './nanoAddress.js';
 
 // Nano (XNO) is the fee-free, instant rail of the Nano network. Unlike EVM or
 // Solana it has no gas, no token accounts and no facilitator role: a settlement
@@ -18,7 +20,108 @@ export interface NanoPaymentRequirement {
     name: 'Nano';
     version: '2';
     work: 'required';
+    // Present on an issued offer: the order this payment must be bound to.
+    orderId?: string;
+    // Hex of the 32-byte commitment the send block must carry as its
+    // representative (encode it as a nano_ account). See NanoProvider.
+    representativePubkey?: string;
   };
+}
+
+export interface NanoOrder {
+  orderId: string;
+  payTo: string;
+  amountRaw: string;
+  expiresAt: number; // ms since epoch
+  status: 'pending' | 'paid';
+  blockHash?: string;
+  payer?: string;
+}
+
+/**
+ * Persistent order + block-claim store. Injectable so a deployment can back it
+ * with its own database; the default is a JSON file that survives a restart.
+ * claimBlock must be atomic: it returns false when the hash is already claimed
+ * (a block hash maps to exactly one order).
+ */
+export interface NanoOrderStore {
+  putOrder(order: NanoOrder): void;
+  getOrder(orderId: string): NanoOrder | undefined;
+  claimBlock(blockHash: string, orderId: string, expiresAt: number): boolean;
+}
+
+/** File-backed store (synchronous read-modify-write: atomic within a process). */
+export class FileNanoOrderStore implements NanoOrderStore {
+  constructor(private readonly path: string = process.env.NANO_STATE_FILE || '.nano-state.json') {}
+
+  private load(): { orders: Record<string, NanoOrder>; claims: Record<string, { orderId: string; expiresAt: number }> } {
+    if (!existsSync(this.path)) return { orders: {}, claims: {} };
+    return JSON.parse(readFileSync(this.path, 'utf8'));
+  }
+  private save(state: object) {
+    const tmp = `${this.path}.tmp`;
+    writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+    renameSync(tmp, this.path);
+  }
+  putOrder(order: NanoOrder) {
+    const s = this.load();
+    s.orders[order.orderId] = order;
+    this.save(s);
+  }
+  getOrder(orderId: string) {
+    return this.load().orders[orderId];
+  }
+  claimBlock(blockHash: string, orderId: string, expiresAt: number) {
+    const s = this.load();
+    const prior = s.claims[blockHash];
+    if (prior && prior.orderId !== orderId) return false;
+    s.claims[blockHash] = { orderId, expiresAt };
+    this.save(s);
+    return true;
+  }
+}
+
+/** In-memory store for tests. */
+export class MemoryNanoOrderStore implements NanoOrderStore {
+  private orders = new Map<string, NanoOrder>();
+  private claims = new Map<string, string>();
+  putOrder(order: NanoOrder) {
+    this.orders.set(order.orderId, { ...order });
+  }
+  getOrder(orderId: string) {
+    const o = this.orders.get(orderId);
+    return o && { ...o };
+  }
+  claimBlock(blockHash: string, orderId: string, _expiresAt?: number) {
+    const prior = this.claims.get(blockHash);
+    if (prior && prior !== orderId) return false;
+    this.claims.set(blockHash, orderId);
+    return true;
+  }
+}
+
+export const NANO_RPC_TIMEOUT_MS = 10_000;
+export const NANO_RPC_MAX_BYTES = 64 * 1024;
+
+/** https, or plain http only to a loopback host. */
+export function assertSafeRpcUrl(rpcUrl: string): void {
+  let u: URL;
+  try {
+    u = new URL(rpcUrl);
+  } catch {
+    throw new Error(`Invalid Nano RPC URL: ${rpcUrl}`);
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  if (!(u.protocol === 'https:' || (u.protocol === 'http:' && loopback))) {
+    throw new Error('Nano RPC URL must be https (plain http is only allowed for loopback)');
+  }
+}
+
+/** SHA-256("xno-binding/v1/rep|" + orderId + "|" + payTo + "|" + amountRaw). */
+export function orderCommitment(orderId: string, payTo: string, amountRaw: string): Buffer {
+  return createHash('sha256')
+    .update(`xno-binding/v1/rep|${orderId}|${payTo}|${amountRaw}`)
+    .digest();
 }
 
 export interface NanoVerifyResult {
@@ -126,6 +229,7 @@ export interface NanoProviderOptions {
   price: number | string; // in XNO (string avoids exponent-notation loss)
   rpcUrl?: string; // default rpc.nano.to
   fetchFn?: typeof fetch; // injectable for testing
+  store?: NanoOrderStore; // persistent orders + claimed block hashes
 }
 
 /**
@@ -137,9 +241,15 @@ export interface NanoProviderOptions {
  *
  * IMPORTANT — verification accepts a submitted block hash from the buyer
  * and confirms it via block_info. It does NOT read the merchant's
- * account_history (which will be empty for a receive-only address). Each
- * payment is tied to a unique x402 request ID stored in a used-set to
- * prevent replay.
+ * account_history (which will be empty for a receive-only address).
+ *
+ * Binding: every 402 issues an order with a random 128-bit id. The buyer signs
+ * the send block with the order commitment (see orderCommitment) as its
+ * representative, so the block itself names the order, the destination and
+ * the price; a block hash alone, or a block meant for another order, is
+ * refused. A claimed block hash is recorded one-to-one with its order in the
+ * (persistent) store before the payment counts. This is option C of
+ * dhyabi2/xno-call-binding (docs/BINDING-STANDARD.md).
  */
 export class NanoProvider {
   private readonly payTo: string;
@@ -147,8 +257,8 @@ export class NanoProvider {
   private readonly priceRaw: string;
   private readonly rpcUrl: string;
   private readonly fetchFn: typeof fetch;
-  // Track used payment block hashes per request ID to prevent replay.
-  private readonly usedPayments: Map<string, { blockHash: string; payer?: string }> = new Map();
+  private readonly store: NanoOrderStore;
+  private readonly orderTtlMs: number;
 
   constructor(options: NanoProviderOptions) {
     if (!isNanoPayTo(options.payToAddress)) {
@@ -170,11 +280,14 @@ export class NanoProvider {
     this.network = normalized as NanoNetwork;
     this.priceRaw = xnoToRaw(options.price);
     this.rpcUrl = options.rpcUrl || 'https://rpc.nano.to';
+    assertSafeRpcUrl(this.rpcUrl);
     this.fetchFn = options.fetchFn || fetch;
+    this.store = options.store || new FileNanoOrderStore();
+    this.orderTtlMs = DEFAULT_MAX_TIMEOUT_SECONDS * 1000;
   }
 
   /** Build the x402 v2 payment requirement for Nano. */
-  buildRequirements(): NanoPaymentRequirement {
+  buildRequirements(order?: NanoOrder): NanoPaymentRequirement {
     return {
       scheme: 'exact',
       network: this.network,
@@ -186,15 +299,34 @@ export class NanoProvider {
         name: 'Nano',
         version: '2',
         work: 'required',
+        ...(order
+          ? {
+              orderId: order.orderId,
+              representativePubkey: orderCommitment(order.orderId, order.payTo, order.amountRaw).toString('hex'),
+            }
+          : {}),
       },
     };
+  }
+
+  /** Issue a new order (random opaque id) and persist it. */
+  createOrder(): NanoOrder {
+    const order: NanoOrder = {
+      orderId: randomBytes(16).toString('hex'),
+      payTo: this.payTo,
+      amountRaw: this.priceRaw,
+      expiresAt: Date.now() + this.orderTtlMs,
+      status: 'pending',
+    };
+    this.store.putOrder(order);
+    return order;
   }
 
   /** The HTTP 402 response body shape the server returns while unpaid. */
   createPaymentRequiredResponse() {
     return {
       x402Version: 2,
-      accepts: [this.buildRequirements()],
+      accepts: [this.buildRequirements(this.createOrder())],
       error: 'Payment required for service: /process-request',
       resource: {
         description: 'AI request processing service',
@@ -208,11 +340,16 @@ export class NanoProvider {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, ...body }),
+      signal: AbortSignal.timeout(NANO_RPC_TIMEOUT_MS),
     });
     if (!response.ok) {
       throw new Error(`Nano RPC ${action} failed (${response.status})`);
     }
-    return response.json();
+    const declared = Number(response.headers?.get?.('content-length') || 0);
+    if (declared > NANO_RPC_MAX_BYTES) throw new Error('Nano RPC response too large');
+    const text = await response.text();
+    if (text.length > NANO_RPC_MAX_BYTES) throw new Error('Nano RPC response too large');
+    return JSON.parse(text);
   }
 
   /**
@@ -221,143 +358,89 @@ export class NanoProvider {
    * (a receive-only merchant never publishes one — the send block on Nano's
    * ledger is the settlement and the receipt).
    *
-   * @param submittedBlockHash - The block hash the buyer claims paid us.
-   * @param requestId - Unique request ID to detect replay attacks.
+   * @param submittedBlockHash - The block hash the buyer claims paid this order.
+   * @param orderId - The order issued with the 402 (its claim secret).
    */
   async confirmPayment(
     submittedBlockHash: string,
-    requestId: string
+    orderId: string
   ): Promise<NanoVerifyResult> {
-    // --- Replay protection ---
-    // Check that this block hash has not been used for a different request.
-    for (const [rid, payment] of this.usedPayments) {
-      if (payment.blockHash === submittedBlockHash && rid !== requestId) {
-        return {
-          isValid: false,
-          invalidReason: 'Payment block hash already used for a different request',
-        };
-      }
-    }
-    // Check that this request ID hasn't already been paid.
-    if (this.usedPayments.has(requestId)) {
-      return {
-        isValid: false,
-        invalidReason: 'Request ID already has a confirmed payment',
-      };
-    }
+    const fail = (invalidReason: string): NanoVerifyResult => ({ isValid: false, invalidReason });
 
     if (typeof submittedBlockHash !== 'string' || !/^[0-9A-Fa-f]{64}$/.test(submittedBlockHash)) {
-      return {
-        isValid: false,
-        invalidReason: 'Invalid block hash format — must be a 64-char hex string',
-      };
+      return fail('Invalid block hash format — must be a 64-char hex string');
     }
+    const hash = submittedBlockHash.toUpperCase();
+
+    const order = typeof orderId === 'string' ? this.store.getOrder(orderId) : undefined;
+    if (!order) return fail('Unknown order — request a new 402 offer');
+    if (order.status === 'paid') return fail('Order already has a confirmed payment');
+    if (Date.now() > order.expiresAt) return fail('Order expired — request a new 402 offer');
 
     try {
-      const blockData = await this.rpc('block_info', {
-        hash: submittedBlockHash,
-      });
+      const blockData = await this.rpc('block_info', { hash, json_block: 'true' });
 
       // block_info must return a confirmed block
       if (!blockData || blockData.error) {
-        return {
-          isValid: false,
-          invalidReason: blockData?.error || 'Block not found on the Nano network',
-        };
+        return fail(blockData?.error || 'Block not found on the Nano network');
       }
-
-      // Must be a confirmed send block.
-      if (!blockData.confirmed || blockData.confirmed !== 'true') {
-        return {
-          isValid: false,
-          invalidReason: 'Block is not confirmed on the Nano network',
-        };
+      if (!blockData.confirmed || String(blockData.confirmed) !== 'true') {
+        return fail('Block is not confirmed on the Nano network');
       }
       if (blockData.subtype !== 'send') {
-        return {
-          isValid: false,
-          invalidReason: `Block is a ${blockData.subtype} block; expected send`,
-        };
+        return fail(`Block is a ${blockData.subtype} block; expected send`);
       }
 
-      // The link_as_account field is the destination nano_ address.
-      if (!blockData.link_as_account || blockData.link_as_account !== this.payTo) {
-        return {
-          isValid: false,
-          invalidReason: 'Send block destination does not match merchant address',
-        };
+      const contents = blockData.contents || {};
+      // The destination is the nano_ address in link_as_account.
+      const dest = contents.link_as_account ?? blockData.link_as_account;
+      if (!dest || dest !== order.payTo) {
+        return fail('Send block destination does not match merchant address');
+      }
+      // The amount must match this order exactly.
+      if (blockData.amount !== order.amountRaw) {
+        return fail(`Send block amount ${blockData.amount} does not match required ${order.amountRaw}`);
+      }
+      // The block must carry this order's commitment as its representative.
+      const rep = nanoAddressToPubkey(contents.representative);
+      const want = orderCommitment(order.orderId, order.payTo, order.amountRaw);
+      if (!rep || Buffer.compare(Buffer.from(rep), want) !== 0) {
+        return fail('Block is not bound to this order (representative commitment mismatch)');
       }
 
-      // Fee is structurally zero; amount must match exactly.
-      if (blockData.amount !== this.priceRaw) {
-        return {
-          isValid: false,
-          invalidReason: `Send block amount ${blockData.amount} does not match required ${this.priceRaw}`,
-        };
+      // One block, one order: claim the hash (persistently) before counting it.
+      if (!this.store.claimBlock(hash, order.orderId, order.expiresAt)) {
+        return fail('Payment block hash already used for a different order');
       }
+      const payer = blockData.block_account ?? blockData.account ?? contents.account;
+      this.store.putOrder({ ...order, status: 'paid', blockHash: hash, payer });
 
-      // Record this payment so it cannot be replayed.
-      this.usedPayments.set(requestId, { blockHash: submittedBlockHash, payer: blockData.account });
-
-      return {
-        isValid: true,
-        payer: blockData.account, // the sender's nano_ address
-        blockHash: submittedBlockHash,
-      };
+      return { isValid: true, payer, blockHash: hash };
     } catch (error) {
-      return {
-        isValid: false,
-        invalidReason:
-          error instanceof Error ? error.message : 'Nano RPC error',
-      };
+      return fail(error instanceof Error ? error.message : 'Nano RPC error');
     }
   }
 
   /**
-   * Settle by returning the verification result already proven. For Nano,
-   * settlement is the confirmed send block itself — no second on-chain step
-   * exists. The block hash and payer are preserved from the verify phase.
+   * Settle by returning the verification already proven and recorded for this
+   * order. For Nano, settlement is the confirmed send block itself — no
+   * second on-chain step exists.
    */
-  async settle(requestId: string): Promise<NanoSettleResult> {
-    // The payment was already verified and recorded; settle is purely a
-    // lookup in the used-payments set, not a second RPC call.
-    const payment = this.usedPayments.get(requestId);
-    if (!payment) {
+  async settle(orderId: string): Promise<NanoSettleResult> {
+    const order = typeof orderId === 'string' ? this.store.getOrder(orderId) : undefined;
+    if (!order || order.status !== 'paid' || !order.blockHash) {
       return {
         success: false,
         network: this.network,
-        errorReason: 'No verified payment found for this request ID',
+        errorReason: 'No verified payment found for this order',
       };
     }
-    // Verify the block is still confirmed (cemented) — optional but provides
-    // the strongest assurance. A simple confirmation re-check is sufficient.
-    try {
-      const blockData = await this.rpc('block_info', {
-        hash: payment.blockHash,
-      });
-      if (!blockData || blockData.error || blockData.confirmed !== 'true') {
-        return {
-          success: false,
-          network: this.network,
-          errorReason: 'Previously confirmed payment block is no longer confirmed',
-        };
-      }
-      return {
-        success: true,
-        transaction: payment.blockHash,
-        network: this.network,
-        payer: payment.payer,
-      };
-    } catch {
-      // If the RPC fails but we already verified this payment, report success
-      // based on the preserved verification state.
-      return {
-        success: true,
-        transaction: payment.blockHash,
-        network: this.network,
-        payer: payment.payer,
-      };
-    }
+    return {
+      success: true,
+      transaction: order.blockHash,
+      network: this.network,
+      payer: order.payer,
+    };
   }
 }
 

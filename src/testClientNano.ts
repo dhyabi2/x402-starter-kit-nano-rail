@@ -4,7 +4,20 @@
  *
  * Run:  npm run test:nano
  */
-import { xnoToRaw, rawToXno, NanoProvider } from './NanoProvider.js';
+import {
+  xnoToRaw,
+  rawToXno,
+  NanoProvider,
+  MemoryNanoOrderStore,
+  FileNanoOrderStore,
+  assertSafeRpcUrl,
+  orderCommitment,
+  NANO_RPC_MAX_BYTES,
+} from './NanoProvider.js';
+import { blake2b } from './nanoAddress.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 let failures = 0;
 let passed = 0;
@@ -74,6 +87,7 @@ const provider = new NanoProvider({
   network: 'nano:mainnet',
   price: 0.1,
   fetchFn: async () => new Response('{}'),
+  store: new MemoryNanoOrderStore(),
 });
 assert('valid nano_ payTo accepted', true);
 
@@ -111,10 +125,131 @@ const testProvider = new NanoProvider({
   network: 'nano:nano-test-network',
   price: 0.001,
   fetchFn: async () => new Response('{}'),
+  store: new MemoryNanoOrderStore(),
 });
 const testReq = testProvider.buildRequirements();
 assertEqual('test network is nano:nano-test-network', testReq.network, 'nano:nano-test-network');
 assertEqual('test amount is 0.001 XNO', testReq.amount, '1000000000000000000000000000');
+
+// 13. Binding, one-to-one claims, persistence, bounded lookups.
+const ALPHA = '13456789abcdefghijkmnopqrstuwxyz';
+function accountFromPubkey(pub: Uint8Array): string {
+  const enc = (bytes: Uint8Array, chars: number) => {
+    let n = 0n;
+    for (const b of bytes) n = (n << 8n) | BigInt(b);
+    let out = '';
+    for (let i = 0; i < chars; i++) {
+      out = ALPHA[Number(n & 31n)] + out;
+      n >>= 5n;
+    }
+    return out;
+  };
+  return 'nano_' + enc(pub, 52) + enc(blake2b(pub, 5).reverse(), 8);
+}
+const PAY_TO = 'nano_1111111111111111111111111111111111111111111111111111hifc8npp';
+const H1 = 'A'.repeat(64);
+function node(blocks: Record<string, any>) {
+  return async (_u: any, init: any) => {
+    const { hash } = JSON.parse(init.body);
+    return new Response(JSON.stringify(blocks[hash] ?? { error: 'Block not found' }));
+  };
+}
+function sendBlock(order: any, repOrderId: string) {
+  const rep = accountFromPubkey(orderCommitment(repOrderId, order.payTo, order.amountRaw));
+  return {
+    confirmed: 'true',
+    subtype: 'send',
+    amount: order.amountRaw,
+    block_account: 'nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3',
+    contents: { link_as_account: order.payTo, representative: rep },
+  };
+}
+{
+  const store = new MemoryNanoOrderStore();
+  const blocks: Record<string, any> = {};
+  const p = new NanoProvider({ payToAddress: PAY_TO, network: 'nano:mainnet', price: 0.1, fetchFn: node(blocks), store });
+  const a = p.createOrder();
+  const b = p.createOrder();
+  assert('order ids are opaque 128-bit hex', /^[0-9a-f]{32}$/.test(a.orderId) && a.orderId !== b.orderId);
+
+  // an otherwise-correct send with no commitment is refused (any-unclaimed-send)
+  blocks[H1] = { ...sendBlock(a, a.orderId), contents: { link_as_account: PAY_TO } };
+  assertEqual('unbound block refused', (await p.confirmPayment(H1, a.orderId)).isValid, false);
+
+  // a block bound to order A cannot pay order B
+  blocks[H1] = sendBlock(a, a.orderId);
+  assertEqual('block for A refused for B', (await p.confirmPayment(H1, b.orderId)).isValid, false);
+
+  // unknown order id refused (a payer address or guess is not an order)
+  assertEqual('unknown order refused', (await p.confirmPayment(H1, 'nano_someone')).isValid, false);
+
+  // wrong amount refused even when bound
+  blocks[H1] = { ...sendBlock(a, a.orderId), amount: '1' };
+  assertEqual('wrong amount refused', (await p.confirmPayment(H1, a.orderId)).isValid, false);
+
+  // bound, exact: accepted once, then the order and the hash are spent
+  blocks[H1] = sendBlock(a, a.orderId);
+  assertEqual('bound block accepted', (await p.confirmPayment(H1, a.orderId)).isValid, true);
+  assertEqual('order paid once', (await p.confirmPayment(H1, a.orderId)).isValid, false);
+  assertEqual('settle after verify', (await p.settle(a.orderId)).success, true);
+  assertEqual('settle for unpaid order fails', (await p.settle(b.orderId)).success, false);
+
+  // a hash claimed by one order is refused for another even if it carried the commitment
+  assertEqual('claim is one-to-one', store.claimBlock(H1.toUpperCase(), b.orderId, 0), false);
+
+  // expired order refused
+  const c = p.createOrder();
+  store.putOrder({ ...c, expiresAt: Date.now() - 1 });
+  blocks['C'.repeat(64)] = sendBlock(c, c.orderId);
+  assertEqual('expired order refused', (await p.confirmPayment('C'.repeat(64), c.orderId)).isValid, false);
+}
+
+// persistence: a restart (new provider, same file) keeps orders and claims
+{
+  const dir = mkdtempSync(join(tmpdir(), 'nano-state-'));
+  const file = join(dir, 'state.json');
+  const blocks: Record<string, any> = {};
+  const mk = () =>
+    new NanoProvider({ payToAddress: PAY_TO, network: 'nano:mainnet', price: 0.1, fetchFn: node(blocks), store: new FileNanoOrderStore(file) });
+  const p1 = mk();
+  const o = p1.createOrder();
+  blocks[H1] = sendBlock(o, o.orderId);
+  assertEqual('pays before restart', (await p1.confirmPayment(H1, o.orderId)).isValid, true);
+  const p2 = mk();
+  const o2 = p2.createOrder();
+  blocks[H1] = sendBlock(o2, o2.orderId);
+  assertEqual('replay after restart refused', (await p2.confirmPayment(H1, o2.orderId)).isValid, false);
+  assertEqual('paid order survives restart', (await p2.settle(o.orderId)).success, true);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// bounded lookups
+try {
+  assertSafeRpcUrl('http://rpc.example.com');
+  assert('remote plain-http RPC refused', false);
+} catch {
+  assert('remote plain-http RPC refused', true);
+}
+try {
+  assertSafeRpcUrl('http://127.0.0.1:7076');
+  assertSafeRpcUrl('https://rpc.nano.to');
+  assert('https and loopback http allowed', true);
+} catch {
+  assert('https and loopback http allowed', false);
+}
+{
+  const store = new MemoryNanoOrderStore();
+  let signal: any;
+  const big = async (_u: any, init: any) => {
+    signal = init.signal;
+    return new Response('x'.repeat(NANO_RPC_MAX_BYTES + 1));
+  };
+  const p = new NanoProvider({ payToAddress: PAY_TO, network: 'nano:mainnet', price: 0.1, fetchFn: big, store });
+  const o = p.createOrder();
+  const r = await p.confirmPayment(H1, o.orderId);
+  assert('oversized node response refused', r.isValid === false && /too large/.test(r.invalidReason || ''));
+  assert('node lookup has an abort signal', signal !== undefined);
+}
 
 console.log(`\n📊 Results: ${passed} passed, ${failures} failed`);
 if (failures > 0) {

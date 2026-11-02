@@ -255,6 +255,8 @@ Nano (XNO) is unique among x402 rails: it has **no gas, no smart contracts, no t
 | Mainnet | `nano` or `nano:mainnet` | Server confirms exact-amount block via Nano RPC |
 | Test Network | `nano:nano-test-network` | Same flow on test infrastructure |
 
+**How a Nano payment is bound to an order.** A Nano block carries no memo, so a bare "confirmed send of the right amount" would let any payer claim any order. Each 402 therefore issues an order (`extra.orderId`, random 128-bit) and a commitment `SHA-256("xno-binding/v1/rep|" + orderId + "|" + payTo + "|" + amountRaw)` (`extra.representativePubkey`, hex). The buyer signs the send block with that value as its representative (encoded as a `nano_` account) and submits `blockHash` and `orderId`. The server checks the block is confirmed, pays exactly `amount` to `payTo`, carries the commitment, then claims the block hash one-to-one with the order in a persistent store (`NANO_STATE_FILE`, default `.nano-state.json`; inject your own `NanoOrderStore` for a database) before it counts. Node lookups time out after 10 s, are capped at 64 KB, and a non-loopback `http://` RPC URL is refused. See [xno-call-binding](https://github.com/dhyabi2/xno-call-binding) (option C).
+
 **To try Nano:**
 
 ```bash
