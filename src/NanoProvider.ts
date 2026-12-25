@@ -227,7 +227,7 @@ export interface NanoProviderOptions {
   payToAddress: string;
   network: string; // 'nano:mainnet' | 'nano:nano-test-network' | 'nano'
   price: number | string; // in XNO (string avoids exponent-notation loss)
-  rpcUrl?: string; // default rpc.nano.to
+  rpcUrl?: string; // default rainstorm.city/api
   fetchFn?: typeof fetch; // injectable for testing
   store?: NanoOrderStore; // persistent orders + claimed block hashes
 }
@@ -279,7 +279,7 @@ export class NanoProvider {
     }
     this.network = normalized as NanoNetwork;
     this.priceRaw = xnoToRaw(options.price);
-    this.rpcUrl = options.rpcUrl || 'https://rpc.nano.to';
+    this.rpcUrl = options.rpcUrl || 'https://rainstorm.city/api';
     assertSafeRpcUrl(this.rpcUrl);
     this.fetchFn = options.fetchFn || fetch;
     this.store = options.store || new FileNanoOrderStore();

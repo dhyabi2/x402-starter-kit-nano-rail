@@ -232,7 +232,7 @@ try {
 }
 try {
   assertSafeRpcUrl('http://127.0.0.1:7076');
-  assertSafeRpcUrl('https://rpc.nano.to');
+  assertSafeRpcUrl('https://rainstorm.city/api');
   assert('https and loopback http allowed', true);
 } catch {
   assert('https and loopback http allowed', false);

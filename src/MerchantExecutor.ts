@@ -487,7 +487,7 @@ export class MerchantExecutor {
   async initialize(): Promise<void> {
     // Nano needs no facilitator: the on-chain block is the settlement.
     if (this.nanoProvider) {
-      console.log('✅ x402 Nano settlement provider initialized (rpc.nano.to)');
+      console.log('✅ x402 Nano settlement provider initialized (rainstorm.city/api)');
       return;
     }
     if (this.mode === 'facilitator') {
