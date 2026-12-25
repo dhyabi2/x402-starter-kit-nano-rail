@@ -74,7 +74,8 @@ const SUPPORTED_NETWORKS: string[] = [
   'solana-devnet',
   // Nano (XNO) — feeless, instant, no facilitator
   'nano',
-  'nano:nano-test-network',
+  'nano:mainnet',
+  'nano:testnet',
   // CAIP-2 format (eip155:chainId)
   'eip155:8453',      // Base
   'eip155:84532',     // Base Sepolia

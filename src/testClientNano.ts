@@ -122,13 +122,34 @@ assertEqual('offline settle returns failure', offlineSettle.success, false);
 // 12. Test network
 const testProvider = new NanoProvider({
   payToAddress: 'nano_1111111111111111111111111111111111111111111111111111hifc8npp',
-  network: 'nano:nano-test-network',
+  network: 'nano:testnet',
+  rpcUrl: 'http://127.0.0.1:17076',
   price: 0.001,
   fetchFn: async () => new Response('{}'),
   store: new MemoryNanoOrderStore(),
 });
 const testReq = testProvider.buildRequirements();
-assertEqual('test network is nano:nano-test-network', testReq.network, 'nano:nano-test-network');
+assertEqual('test network is nano:testnet', testReq.network, 'nano:testnet');
+// 12b. nano:testnet without its own node is refused (the default node is mainnet),
+//      and Nano network ids other than nano:mainnet / nano:testnet are refused.
+const refuses = (opts: Record<string, unknown>, re: RegExp) => {
+  try {
+    new NanoProvider({
+      payToAddress: 'nano_1111111111111111111111111111111111111111111111111111hifc8npp',
+      price: 0.001,
+      fetchFn: async () => new Response('{}'),
+      store: new MemoryNanoOrderStore(),
+      ...opts,
+    } as any);
+    return false;
+  } catch (e) {
+    return re.test(String((e as Error).message));
+  }
+};
+assertEqual('nano:testnet without rpcUrl refused', refuses({ network: 'nano:testnet' }, /rpcUrl is required/), true);
+for (const bad of ['nano:nano-test-network', 'nano:live', 'nano:test', 'nano:beta', 'nano:Mainnet', 'nano:']) {
+  assertEqual(`${bad} refused`, refuses({ network: bad, rpcUrl: 'http://127.0.0.1:17076' }, /Unknown Nano network/), true);
+}
 assertEqual('test amount is 0.001 XNO', testReq.amount, '1000000000000000000000000000');
 
 // 13. Binding, one-to-one claims, persistence, bounded lookups.

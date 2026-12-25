@@ -11,7 +11,7 @@ import { isValidNanoAddress, nanoAddressToPubkey } from './nanoAddress.js';
 
 export interface NanoPaymentRequirement {
   scheme: 'exact';
-  network: 'nano:mainnet' | 'nano:nano-test-network';
+  network: 'nano:mainnet' | 'nano:testnet';
   amount: string; // integer raw XNO, 30 decimals
   asset: 'XNO';
   payTo: string; // receive-only nano_... address (no private key needed)
@@ -145,7 +145,7 @@ const DEFAULT_MAX_TIMEOUT_SECONDS = 600;
 
 // Both Nano networks use the same address alphabet but different network
 // prefix; this maps a CAIP-2-like network value to a Nano RPC node.
-const NANO_NETWORKS = ['nano:mainnet', 'nano:nano-test-network'] as const;
+const NANO_NETWORKS = ['nano:mainnet', 'nano:testnet'] as const;
 export type NanoNetwork = (typeof NANO_NETWORKS)[number];
 
 /**
@@ -225,9 +225,9 @@ function isNanoPayTo(address: string): boolean {
 
 export interface NanoProviderOptions {
   payToAddress: string;
-  network: string; // 'nano:mainnet' | 'nano:nano-test-network' | 'nano'
+  network: string; // 'nano:mainnet' | 'nano:testnet' | 'nano' (= nano:mainnet)
   price: number | string; // in XNO (string avoids exponent-notation loss)
-  rpcUrl?: string; // default rainstorm.city/api
+  rpcUrl?: string; // default rainstorm.city/api (mainnet); required for nano:testnet
   fetchFn?: typeof fetch; // injectable for testing
   store?: NanoOrderStore; // persistent orders + claimed block hashes
 }
@@ -274,10 +274,16 @@ export class NanoProvider {
         : options.network;
     if (!NANO_NETWORKS.includes(normalized as NanoNetwork)) {
       throw new Error(
-        `Unknown Nano network "${options.network}". Use "nano:mainnet" or "nano:nano-test-network".`
+        `Unknown Nano network "${options.network}". Use "nano:mainnet" (or "nano") or "nano:testnet".`
       );
     }
     this.network = normalized as NanoNetwork;
+    // A Nano block carries no network id: the node decides which ledger is
+    // read. The default node is a mainnet node, so a test network must name
+    // its own, or a nano:testnet payment would be checked against mainnet.
+    if (this.network !== 'nano:mainnet' && !options.rpcUrl) {
+      throw new Error(`rpcUrl is required for ${this.network} (the default node is a mainnet node)`);
+    }
     this.priceRaw = xnoToRaw(options.price);
     this.rpcUrl = options.rpcUrl || 'https://rainstorm.city/api';
     assertSafeRpcUrl(this.rpcUrl);
