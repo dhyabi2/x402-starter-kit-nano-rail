@@ -630,7 +630,13 @@ export class MerchantExecutor {
       // authorization). It is never taken from the payer's address.
       const orderId =
         payloadAuth.orderId || (payload as any).accepted?.extra?.orderId || '';
-      const result = await this.nanoProvider.confirmPayment(submittedBlockHash, orderId);
+      // x402nano exact: an unpublished signed block in payload.block, which
+      // is verified and published here. Otherwise the hash of a published one.
+      const signedBlock = (payload as any).payload?.block;
+      const result =
+        signedBlock && typeof signedBlock === 'object'
+          ? await this.nanoProvider.confirmSignedBlock(signedBlock, orderId)
+          : await this.nanoProvider.confirmPayment(submittedBlockHash, orderId);
       const mapped: VerifyResult = {
         isValid: result.isValid,
         payer: result.payer,

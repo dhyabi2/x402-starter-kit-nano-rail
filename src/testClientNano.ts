@@ -13,8 +13,10 @@ import {
   assertSafeRpcUrl,
   orderCommitment,
   NANO_RPC_MAX_BYTES,
+  parseSendBlock,
+  stateBlockHash,
 } from './NanoProvider.js';
-import { blake2b } from './nanoAddress.js';
+import { blake2b, nanoAddressToPubkey as nanoAddressToPubkeyForTest } from './nanoAddress.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -270,6 +272,175 @@ try {
   const r = await p.confirmPayment(H1, o.orderId);
   assert('oversized node response refused', r.isValid === false && /too large/.test(r.invalidReason || ''));
   assert('node lookup has an abort signal', signal !== undefined);
+}
+
+// 14. x402nano payload.block: the merchant verifies and publishes an unpublished signed block.
+{
+  // A real mainnet block (height 44 of nano_3t6k35gi..., an epoch block) hashes to its known hash.
+  const key = (a: string) => {
+    const k = nanoAddressToPubkeyForTest(a);
+    if (!k) throw new Error('bad test address ' + a);
+    return k;
+  };
+  assertEqual(
+    'state block hash matches a real block',
+    stateBlockHash(
+      key('nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3'),
+      Buffer.from('6875C0DBFE5C44D8F8CFF431BC69ED5587C68F89F0663F2BC1FBBFCB46DC5989', 'hex'),
+      key('nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3'),
+      325586539664609129644855132177n,
+      Buffer.from('65706F636820763220626C6F636B000000000000000000000000000000000000', 'hex')
+    ),
+    '023B94B7D27B311666C8636954FE17F1FD2EAA97A8BAC27DE5084FBBD5C6B02C'
+  );
+
+  const MERCHANT = accountFromPubkey(new Uint8Array(32).fill(7));
+  const PAYER = accountFromPubkey(new Uint8Array(32).fill(9));
+  const FRONTIER = 'B'.repeat(64);
+  const BEFORE = 5_000_000_000_000_000_000_000_000_000_000n; // 5 XNO
+  const PRICE = '100000000000000000000000000000'; // 0.1 XNO
+  const signed = (over: Record<string, string> = {}) => ({
+    type: 'state',
+    account: PAYER,
+    previous: FRONTIER,
+    representative: PAYER,
+    balance: (BEFORE - BigInt(PRICE)).toString(),
+    link: '07'.repeat(32),
+    link_as_account: MERCHANT,
+    signature: 'C'.repeat(128),
+    work: '0123456789abcdef',
+    ...over,
+  });
+  const hashOf = (b: any) => (parseSendBlock(b) as any).hash as string;
+
+  // A fake node: published blocks by hash, the payer's account, and what process does.
+  const chain = () => {
+    const st = {
+      blocks: {} as Record<string, any>,
+      processed: [] as any[],
+      process: 'ok' as 'ok' | 'reject' | 'throw',
+      confirmOnProcess: true,
+    };
+    const fetchFn = async (_u: any, init: any) => {
+      const req = JSON.parse(init.body);
+      if (req.action === 'block_info') {
+        return new Response(JSON.stringify(st.blocks[req.hash] ?? { error: 'Block not found' }));
+      }
+      if (req.action === 'account_info') {
+        return new Response(JSON.stringify({ frontier: FRONTIER, confirmed_frontier: FRONTIER, confirmed_balance: BEFORE.toString(), balance: BEFORE.toString() }));
+      }
+      if (req.action === 'process') {
+        st.processed.push(req.block);
+        if (st.process === 'throw') throw new Error('timeout');
+        if (st.process === 'reject') return new Response(JSON.stringify({ error: 'Bad signature' }));
+        const h = hashOf(req.block);
+        st.blocks[h] = { confirmed: st.confirmOnProcess ? 'true' : 'false', subtype: 'send', amount: PRICE, contents: req.block };
+        return new Response(JSON.stringify({ hash: h }));
+      }
+      return new Response(JSON.stringify({ error: 'unknown action' }));
+    };
+    return { st, fetchFn };
+  };
+  const provider = (fetchFn: any, store = new MemoryNanoOrderStore()) =>
+    new NanoProvider({ payToAddress: MERCHANT, network: 'nano:mainnet', price: 0.1, fetchFn, store, confirmPolls: 2, confirmPollMs: 0 });
+
+  // accepted: verified, published once, counted when confirmed; settle reports it
+  {
+    const { st, fetchFn } = chain();
+    const store = new MemoryNanoOrderStore();
+    const p = provider(fetchFn, store);
+    const a = p.createOrder();
+    const b = p.createOrder();
+    const r = await p.confirmSignedBlock(signed(), a.orderId);
+    assertEqual('signed block accepted', r.isValid, true);
+    assertEqual('payer is the block account', r.payer, PAYER);
+    assertEqual('published exactly once', st.processed.length, 1);
+    assertEqual('published without link_as_account', st.processed[0].link_as_account, undefined);
+    assertEqual('settle reports the block', (await p.settle(a.orderId)).transaction, hashOf(signed()));
+    // the same block again: the order is paid, and for another order it is now public
+    assertEqual('same block, same order refused', (await p.confirmSignedBlock(signed(), a.orderId)).isValid, false);
+    const again = await p.confirmSignedBlock(signed(), b.orderId);
+    assert('published block refused for another order', !again.isValid && /already published/.test(again.invalidReason || ''));
+    // block-then-hash: its hash cannot pay another order either
+    assertEqual('its hash refused for another order', (await p.confirmPayment(hashOf(signed()), b.orderId)).isValid, false);
+    assertEqual('published once in all', st.processed.length, 1);
+  }
+
+  // a block already on the ledger (someone else's payment) is refused and leaves no claim
+  {
+    const { st, fetchFn } = chain();
+    const store = new MemoryNanoOrderStore();
+    const p = provider(fetchFn, store);
+    const o = p.createOrder();
+    st.blocks[hashOf(signed())] = { confirmed: 'true', subtype: 'send', amount: PRICE, contents: signed() };
+    assertEqual('on-chain block refused', (await p.confirmSignedBlock(signed(), o.orderId)).isValid, false);
+    assertEqual('nothing published', st.processed.length, 0);
+    assertEqual('no claim left behind', store.claimBlock(hashOf(signed()), 'someone-else', 0), true);
+  }
+
+  // wrong previous, wrong amount, wrong destination, malformed: refused before publishing
+  {
+    const { st, fetchFn } = chain();
+    const p = provider(fetchFn);
+    const o = p.createOrder();
+    const cases: [string, any][] = [
+      ['previous is not the confirmed frontier', signed({ previous: 'D'.repeat(64) })],
+      ['balance moves too little', signed({ balance: (BEFORE - BigInt(PRICE) + 1n).toString() })],
+      ['balance moves too much', signed({ balance: (BEFORE - BigInt(PRICE) - 1n).toString() })],
+      ['link is not the merchant', signed({ link: '08'.repeat(32), link_as_account: MERCHANT })],
+      ['no work', signed({ work: '' })],
+      ['short signature', signed({ signature: 'C'.repeat(127) })],
+      ['not a state block', signed({ type: 'send' })],
+      ['not an object', 'ABCD'],
+    ];
+    for (const [label, blk] of cases) {
+      assertEqual(`refused: ${label}`, (await p.confirmSignedBlock(blk, o.orderId)).isValid, false);
+    }
+    assertEqual('none of them published', st.processed.length, 0);
+    assertEqual('unknown order refused', (await p.confirmSignedBlock(signed(), 'nope')).isValid, false);
+  }
+
+  // the node refuses the block (e.g. a tampered signature): not paid, the order stays open
+  {
+    const { st, fetchFn } = chain();
+    const p = provider(fetchFn);
+    const o = p.createOrder();
+    st.process = 'reject';
+    const r = await p.confirmSignedBlock(signed({ signature: 'E'.repeat(128) }), o.orderId);
+    assert('node refusal is a refusal', !r.isValid && /refused/.test(r.invalidReason || ''));
+    st.process = 'ok';
+    assertEqual('order open for a good block', (await p.confirmSignedBlock(signed(), o.orderId)).isValid, true);
+  }
+
+  // process times out: kept as in flight; the same block later only waits for confirmation
+  {
+    const { st, fetchFn } = chain();
+    const p = provider(fetchFn);
+    const o = p.createOrder();
+    st.process = 'throw';
+    const r = await p.confirmSignedBlock(signed(), o.orderId);
+    assert('timeout is not a payment', !r.isValid && /send the same payment again/.test(r.invalidReason || ''));
+    assertEqual('another block refused while one is in flight', (await p.confirmSignedBlock(signed({ representative: MERCHANT }), o.orderId)).isValid, false);
+    // the node did get it after all
+    st.blocks[hashOf(signed())] = { confirmed: 'true', subtype: 'send', amount: PRICE, contents: signed() };
+    st.process = 'ok';
+    const before = st.processed.length;
+    assertEqual('retry after timeout accepted', (await p.confirmSignedBlock(signed(), o.orderId)).isValid, true);
+    assertEqual('retry did not publish again', st.processed.length, before);
+  }
+
+  // published but not yet confirmed: refused for now, accepted on a later retry
+  {
+    const { st, fetchFn } = chain();
+    const p = provider(fetchFn);
+    const o = p.createOrder();
+    st.confirmOnProcess = false;
+    assertEqual('unconfirmed not counted', (await p.confirmSignedBlock(signed(), o.orderId)).isValid, false);
+    assertEqual('settle before confirmation fails', (await p.settle(o.orderId)).success, false);
+    st.blocks[hashOf(signed())].confirmed = 'true';
+    assertEqual('confirmed on retry', (await p.confirmSignedBlock(signed(), o.orderId)).isValid, true);
+    assertEqual('published once', st.processed.length, 1);
+  }
 }
 
 console.log(`\n📊 Results: ${passed} passed, ${failures} failed`);

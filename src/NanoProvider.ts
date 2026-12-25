@@ -1,7 +1,7 @@
 import type { PaymentPayload } from '@x402/core/types';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { isValidNanoAddress, nanoAddressToPubkey } from './nanoAddress.js';
+import { blake2b, isValidNanoAddress, nanoAddressToPubkey } from './nanoAddress.js';
 
 // Nano (XNO) is the fee-free, instant rail of the Nano network. Unlike EVM or
 // Solana it has no gas, no token accounts and no facilitator role: a settlement
@@ -230,6 +230,8 @@ export interface NanoProviderOptions {
   rpcUrl?: string; // default rainstorm.city/api (mainnet); required for nano:testnet
   fetchFn?: typeof fetch; // injectable for testing
   store?: NanoOrderStore; // persistent orders + claimed block hashes
+  confirmPolls?: number; // block_info reads while waiting for a published block (default 20)
+  confirmPollMs?: number; // pause between them (default 500 ms)
 }
 
 /**
@@ -259,6 +261,8 @@ export class NanoProvider {
   private readonly fetchFn: typeof fetch;
   private readonly store: NanoOrderStore;
   private readonly orderTtlMs: number;
+  private readonly confirmPolls: number;
+  private readonly confirmPollMs: number;
 
   constructor(options: NanoProviderOptions) {
     if (!isNanoPayTo(options.payToAddress)) {
@@ -290,6 +294,8 @@ export class NanoProvider {
     this.fetchFn = options.fetchFn || fetch;
     this.store = options.store || new FileNanoOrderStore();
     this.orderTtlMs = DEFAULT_MAX_TIMEOUT_SECONDS * 1000;
+    this.confirmPolls = Math.max(1, options.confirmPolls ?? 20);
+    this.confirmPollMs = options.confirmPollMs ?? 500;
   }
 
   /** Build the x402 v2 payment requirement for Nano. */
@@ -341,7 +347,7 @@ export class NanoProvider {
     };
   }
 
-  private async rpc(action: 'account_history' | 'block_info', body: object): Promise<any> {
+  private async rpc(action: 'account_history' | 'account_info' | 'block_info' | 'process', body: object): Promise<any> {
     const response = await this.fetchFn(this.rpcUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -428,6 +434,101 @@ export class NanoProvider {
   }
 
   /**
+   * Verify and publish a signed send block that the buyer has NOT published
+   * (`payload.block`, as in the x402nano exact scheme,
+   * https://github.com/x402nano/schemes/blob/main/exact.md). The block is
+   * checked against the order and the payer's confirmed account state, then
+   * published with `process` and counted only once the network confirms it,
+   * so nothing is served before the money has moved. The node checks the
+   * signature and the work when it processes the block.
+   *
+   * A block that is already on the ledger is refused: its contents are public,
+   * so anyone could present it. That is also why this path needs no
+   * representative commitment; the hash path keeps it.
+   *
+   * @param block - The signed state block (JSON fields as the node uses them).
+   * @param orderId - The order issued with the 402.
+   */
+  async confirmSignedBlock(block: unknown, orderId: string): Promise<NanoVerifyResult> {
+    const fail = (invalidReason: string): NanoVerifyResult => ({ isValid: false, invalidReason });
+
+    const parsed = parseSendBlock(block);
+    if (typeof parsed === 'string') return fail(parsed);
+    const { hash } = parsed;
+
+    const order = typeof orderId === 'string' ? this.store.getOrder(orderId) : undefined;
+    if (!order) return fail('Unknown order — request a new 402 offer');
+    if (order.status === 'paid') return fail('Order already has a confirmed payment');
+    if (Date.now() > order.expiresAt) return fail('Order expired — request a new 402 offer');
+    const payToKey = nanoAddressToPubkey(order.payTo);
+    if (!payToKey || Buffer.compare(Buffer.from(payToKey), parsed.link) !== 0) {
+      return fail('Send block link does not match merchant address');
+    }
+    // One block in flight per order. Only the block this order already
+    // published may be presented again (to wait for its confirmation).
+    const retry = order.blockHash === hash;
+    if (order.blockHash && !retry) return fail('Order already has a payment in flight');
+
+    try {
+      if (!retry) {
+        // A block already on the ledger is public: refuse it before any claim.
+        const known = await this.rpc('block_info', { hash, json_block: 'true' });
+        if (!known || known.error !== 'Block not found') {
+          if (known && !known.error) return fail('Block is already published; send the signed block unpublished');
+          throw new Error(known?.error || 'block_info gave no answer');
+        }
+        const info = await this.rpc('account_info', {
+          account: parsed.account,
+          include_confirmed: 'true',
+        });
+        if (!info || info.error) return fail(`Payer account cannot be read: ${info?.error || 'no answer'}`);
+        if (info.frontier !== parsed.previous || info.confirmed_frontier !== parsed.previous) {
+          return fail('Block previous is not the payer account confirmed frontier');
+        }
+        const before = String(info.confirmed_balance ?? info.balance ?? '');
+        if (!/^\d{1,40}$/.test(before) || BigInt(before) - BigInt(parsed.balance) !== BigInt(order.amountRaw)) {
+          return fail(`Send block does not move exactly ${order.amountRaw} raw`);
+        }
+        if (!this.store.claimBlock(hash, order.orderId, order.expiresAt)) {
+          return fail('Payment block hash already used for a different order');
+        }
+        // Recorded before publishing: a lost answer is resolved by a retry.
+        this.store.putOrder({ ...order, blockHash: hash });
+      }
+
+      const seen = await this.rpc('block_info', { hash, json_block: 'true' });
+      if (seen?.error === 'Block not found') {
+        let published: any;
+        try {
+          published = await this.rpc('process', { json_block: 'true', subtype: 'send', block: parsed.json });
+        } catch (error) {
+          return fail(`Block may be published; send the same payment again (${error instanceof Error ? error.message : 'process failed'})`);
+        }
+        if (!published || published.hash !== hash) {
+          // Refused by the node (signature, work, balance, fork...): this
+          // block can never pay, and the order is free for another one.
+          this.store.putOrder({ ...order, blockHash: undefined });
+          return fail(`Node refused the block: ${published?.error || 'no hash returned'}`);
+        }
+      } else if (!seen || seen.error) {
+        throw new Error(seen?.error || 'block_info gave no answer');
+      }
+
+      for (let i = 0; i < this.confirmPolls; i++) {
+        const state = i === 0 && seen && !seen.error ? seen : await this.rpc('block_info', { hash, json_block: 'true' });
+        if (state && String(state.confirmed) === 'true') {
+          this.store.putOrder({ ...order, status: 'paid', blockHash: hash, payer: parsed.account });
+          return { isValid: true, payer: parsed.account, blockHash: hash };
+        }
+        if (i + 1 < this.confirmPolls) await new Promise((r) => setTimeout(r, this.confirmPollMs));
+      }
+      return fail('Block published but not confirmed yet; send the same payment again shortly');
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : 'Nano RPC error');
+    }
+  }
+
+  /**
    * Settle by returning the verification already proven and recorded for this
    * order. For Nano, settlement is the confirmed send block itself — no
    * second on-chain step exists.
@@ -448,6 +549,59 @@ export class NanoProvider {
       payer: order.payer,
     };
   }
+}
+
+const HEX = (n: number) => new RegExp(`^[0-9A-Fa-f]{${n}}$`);
+
+/** Hash of a state block (BLAKE2b-256 over the preamble and its fields). */
+export function stateBlockHash(account: Uint8Array, previous: Uint8Array, representative: Uint8Array, balance: bigint, link: Uint8Array): string {
+  const bytes = new Uint8Array(176);
+  bytes[31] = 6; // state block preamble
+  bytes.set(account, 32);
+  bytes.set(previous, 64);
+  bytes.set(representative, 96);
+  for (let i = 0; i < 16; i++) bytes[143 - i] = Number((balance >> BigInt(8 * i)) & 0xffn);
+  bytes.set(link, 144);
+  return Buffer.from(blake2b(bytes, 32)).toString('hex').toUpperCase();
+}
+
+/** Read an x402nano `payload.block` send block, or say why it is not one. */
+export function parseSendBlock(block: unknown):
+  | { hash: string; account: string; previous: string; balance: string; link: Buffer; json: Record<string, string> }
+  | string {
+  if (!block || typeof block !== 'object') return 'payload.block is not an object';
+  const b = block as Record<string, unknown>;
+  const str = (k: string) => (typeof b[k] === 'string' ? (b[k] as string) : '');
+  if (str('type') !== 'state') return 'payload.block is not a state block';
+  const account = nanoAddressToPubkey(str('account'));
+  const representative = nanoAddressToPubkey(str('representative'));
+  if (!account || !representative) return 'payload.block has an invalid account or representative';
+  if (!HEX(64).test(str('previous')) || /^0+$/.test(str('previous'))) return 'payload.block previous is not a block hash';
+  if (!HEX(64).test(str('link'))) return 'payload.block link is not 64 hex characters';
+  if (!/^\d{1,39}$/.test(str('balance'))) return 'payload.block balance is not a raw amount';
+  if (!HEX(128).test(str('signature'))) return 'payload.block signature is not 128 hex characters';
+  if (!HEX(16).test(str('work'))) return 'payload.block work is not 16 hex characters';
+  const previous = str('previous').toUpperCase();
+  const link = Buffer.from(str('link'), 'hex');
+  const hash = stateBlockHash(account, Buffer.from(previous, 'hex'), representative, BigInt(str('balance')), link);
+  return {
+    hash,
+    account: str('account'),
+    previous,
+    balance: str('balance'),
+    link,
+    // Only the fields the node needs; link_as_account is not covered by the hash.
+    json: {
+      type: 'state',
+      account: str('account'),
+      previous,
+      representative: str('representative'),
+      balance: str('balance'),
+      link: str('link').toUpperCase(),
+      signature: str('signature').toUpperCase(),
+      work: str('work').toLowerCase(),
+    },
+  };
 }
 
 export type { PaymentPayload };
